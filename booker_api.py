@@ -386,14 +386,107 @@ def format_class_label(cfg: dict, match: dict = None) -> str:
     return f"{cfg['CLASS_NAME']} ({cfg['CLASS_DAY']} {cfg['CLASS_TIME']}, {cfg['GYM_NAME']})"
 
 
+def _ics_escape(text: str) -> str:
+    return (str(text).replace("\\", "\\\\").replace(";", "\\;")
+            .replace(",", "\\,").replace("\n", "\\n"))
+
+
+def _ics_fold(line: str) -> str:
+    """Linhas ICS têm no máximo 75 octetos; as continuações começam por espaço."""
+    out, current = [], b""
+    for ch in line:
+        enc = ch.encode("utf-8")
+        if len(current) + len(enc) > (75 if not out else 74):
+            out.append(current.decode("utf-8"))
+            current = b""
+        current += enc
+    out.append(current.decode("utf-8"))
+    return "\r\n ".join(out)
+
+
+def build_calendar_invite(cfg: dict, match: dict, to_addr: str) -> str:
+    """Convite iCalendar (METHOD:REQUEST) para a aula reservada, com a data/hora
+    reais devolvidas pela API. Devolve None se faltar a data ou a hora."""
+    date_str = match.get("date")
+    start_str = match.get("startTime")
+    if not date_str or not start_str:
+        return None
+    day = datetime.strptime(date_str[:10], "%Y-%m-%d").date()
+    sh, sm = (int(x) for x in start_str.split(":"))
+    start = datetime.combine(day, dtime(sh, sm), tzinfo=LISBON_TZ)
+    end_str = match.get("endTime")
+    if end_str:
+        eh, em = (int(x) for x in end_str.split(":"))
+        end = datetime.combine(day, dtime(eh, em), tzinfo=LISBON_TZ)
+    else:
+        end = start + timedelta(minutes=45)
+
+    utc = ZoneInfo("UTC")
+    fmt = "%Y%m%dT%H%M%SZ"
+    name = match.get("name") or cfg["CLASS_NAME"]
+    rooms = ", ".join(match.get("roomNames") or [])
+    location = f"VivaGym {cfg['GYM_NAME']}" + (f" - {rooms}" if rooms else "")
+    instructors = ", ".join(match.get("instructorNames") or [])
+    description = f"Aula {name} reservada automaticamente pelo agente VivaGym."
+    if instructors:
+        description += f"\nInstrutor(a): {instructors}"
+    booking_id = match.get("bookingId") or {}
+    uid = f"vivagym-{booking_id.get('center', 'x')}-{booking_id.get('id', start.strftime('%Y%m%d%H%M'))}@vivagym-booker"
+
+    lines = [
+        "BEGIN:VCALENDAR",
+        "PRODID:-//vivagym-booker//PT",
+        "VERSION:2.0",
+        "CALSCALE:GREGORIAN",
+        "METHOD:REQUEST",
+        "BEGIN:VEVENT",
+        f"UID:{uid}",
+        f"DTSTAMP:{datetime.now(utc).strftime(fmt)}",
+        f"DTSTART:{start.astimezone(utc).strftime(fmt)}",
+        f"DTEND:{end.astimezone(utc).strftime(fmt)}",
+        f"SUMMARY:{_ics_escape(f'VivaGym - {name}')}",
+        f"LOCATION:{_ics_escape(location)}",
+        f"DESCRIPTION:{_ics_escape(description)}",
+        "ORGANIZER;CN=VivaGym Bot:mailto:onboarding@resend.dev",
+        f"ATTENDEE;CN={to_addr};ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=FALSE:mailto:{to_addr}",
+        "SEQUENCE:0",
+        "STATUS:CONFIRMED",
+        "TRANSP:OPAQUE",
+        "BEGIN:VALARM",
+        "ACTION:DISPLAY",
+        "DESCRIPTION:Aula VivaGym",
+        "TRIGGER:-PT60M",
+        "END:VALARM",
+        "END:VEVENT",
+        "END:VCALENDAR",
+    ]
+    return "\r\n".join(_ics_fold(l) for l in lines) + "\r\n"
+
+
 def notify_success(cfg: dict, match: dict = None):
     """Email de sucesso: aula realmente reservada (data/hora da API) e o momento
-    em que a reserva foi feita."""
+    em que a reserva foi feita. Leva em anexo um convite de calendário (.ics)
+    para a aula aparecer no calendário do destinatário."""
     booked_at = now_lisbon().strftime("%d/%m/%Y às %H:%M:%S")
+    attachments = None
+    to_addr = os.getenv("NOTIFY_EMAIL_TO")
+    if match and to_addr:
+        try:
+            ics = build_calendar_invite(cfg, match, to_addr)
+            if ics:
+                attachments = [{
+                    "filename": "aula-vivagym.ics",
+                    "content": base64.b64encode(ics.encode("utf-8")).decode("ascii"),
+                    "content_type": "text/calendar; method=REQUEST; charset=UTF-8",
+                }]
+        except Exception as e:
+            logging.warning(f"Não consegui gerar o convite de calendário: {e}")
     notify(
         "VivaGym - Reserva confirmada",
         f"Reserva efetuada com sucesso: {format_class_label(cfg, match)}.\n"
-        f"Reserva feita em {booked_at} (hora de Lisboa).",
+        f"Reserva feita em {booked_at} (hora de Lisboa)."
+        + ("\nEm anexo segue o convite para o calendário." if attachments else ""),
+        attachments=attachments,
     )
 
 
@@ -422,22 +515,25 @@ $notify.Dispose()
         logging.warning(f"Não consegui mostrar a notificação do Windows: {e}")
 
 
-def notify_email(subject: str, body: str):
+def notify_email(subject: str, body: str, attachments: list = None):
     api_key = os.getenv("RESEND_API_KEY")
     to_addr = os.getenv("NOTIFY_EMAIL_TO")
     if not api_key or not to_addr:
         logging.info("RESEND_API_KEY/NOTIFY_EMAIL_TO não configurados — a saltar notificação por email.")
         return
+    payload = {
+        "from": "VivaGym Bot <onboarding@resend.dev>",
+        "to": [to_addr],
+        "subject": subject,
+        "text": body,
+    }
+    if attachments:
+        payload["attachments"] = attachments
     try:
         resp = requests.post(
             "https://api.resend.com/emails",
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json={
-                "from": "VivaGym Bot <onboarding@resend.dev>",
-                "to": [to_addr],
-                "subject": subject,
-                "text": body,
-            },
+            json=payload,
             timeout=15,
         )
         if resp.status_code >= 300:
@@ -448,8 +544,8 @@ def notify_email(subject: str, body: str):
         logging.warning(f"Erro ao enviar email de notificação: {e}")
 
 
-def notify(title: str, message: str):
-    notify_email(title, message)
+def notify(title: str, message: str, attachments: list = None):
+    notify_email(title, message, attachments)
     if os.name == "nt":
         notify_windows(title, message)
 

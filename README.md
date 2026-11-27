@@ -146,6 +146,7 @@ O workflow `vivagym-persist.yml` aceita inputs (`gym`, `class_name`, `day`, `tim
 
 - Os logs de cada execução ficam em `logs/booker_api_*.log` localmente, ou como artefacto descarregável em cada execução no GitHub Actions (separador Actions → execução → Artifacts).
 - Se a VivaGym mudar a API interna (endpoints, nomes de campos), a `booker_api.py` pode falhar — corre `--discover` de novo (localmente) e partilha o `discover_api_*.json` para eu ajustar. Como reserva, há sempre a `booker.py` (versão browser) por trás.
+- O email de "Reserva confirmada" leva em anexo um **convite de calendário** (`aula-vivagym.ics`, `METHOD:REQUEST`) com a hora real da aula, a sala, o/a instrutor(a) e um lembrete 1h antes. No Outlook/Office 365 aparece como convite e pode ser adicionado ao calendário. O UID é fixo por aula, por isso um reenvio atualiza o mesmo evento em vez de o duplicar.
 - O email de "Reserva confirmada" reporta a data/hora **reais** da aula encontrada e reservada (devolvidas pela API), não o `CLASS_TIME` configurado — que é só o alvo de busca, com a margem de `CLASS_TIME_MARGIN_MINUTES` à volta.
 - O ficheiro `.env` está no `.gitignore` — nunca vai para controlo de versões; na cloud, os mesmos valores vivem nos Secrets/Variables do GitHub, geridos só por ti.
 - O agendamento do GitHub Actions (`cron: "25 9 * * 1"`, Segunda-feira) tem folga suficiente para cobrir hora de Verão e de Inverno em Lisboa — o script espera internamente pela hora exata, por isso não precisas de ajustar o cron duas vezes por ano.
